@@ -803,11 +803,24 @@ function dwellSnapshot(){
   return out;
 }
 function timingPayload(){ return { seconds: Math.round(_visibleNow() / 1000), scroll: _maxScroll, dwell: dwellSnapshot() }; }
-function sendTracking(payload, keepalive){
-  if (!SUBMIT_ENDPOINT) return;
+/* events are queued and sent together (one request every few seconds, or straight away for
+   sign-ins, ratings and leaving the page) - fewer requests, nothing lost in bursts */
+const _queue = [];
+let _flushTimer = 0;
+function flushTracking(keepalive){
+  if (_flushTimer) { clearTimeout(_flushTimer); _flushTimer = 0; }
+  if (!_queue.length || !SUBMIT_ENDPOINT) return;
+  const events = _queue.splice(0, _queue.length);
+  const v = visitorInfo() || {};
+  const body = Object.assign({ type:'batch', proposal: PROPOSAL_NAME, visitor_name: v.name || '', business: v.business || '', sent_ts: Date.now() }, trackingContext(), { events: events });
   try {
-    fetch(SUBMIT_ENDPOINT, { method:'POST', mode:'no-cors', credentials:'omit', keepalive: !!keepalive, headers:{'Content-Type':'text/plain;charset=utf-8'}, body: JSON.stringify(Object.assign({}, trackingContext(), payload)) }).catch(function(){});
+    fetch(SUBMIT_ENDPOINT, { method:'POST', mode:'no-cors', credentials:'omit', keepalive: !!keepalive, headers:{'Content-Type':'text/plain;charset=utf-8'}, body: JSON.stringify(body) }).catch(function(){});
   } catch(e){}
+}
+function sendTracking(payload, now){
+  _queue.push(Object.assign({ ts: Date.now() }, payload));
+  if (now) flushTracking(true);
+  else if (!_flushTimer) _flushTimer = setTimeout(function(){ flushTracking(false); }, 2500);
 }
 function logActivity(label, artist, detail, extra, keepalive){
   if (IS_BOT || ownerDevice()) return;
@@ -829,10 +842,12 @@ function startVisit(){
   function leave(){
     if (_visibleSince) { _visibleMs += Date.now() - _visibleSince; _visibleSince = 0; }
     _pauseDwell();
-    if (_leaveSent || _visibleMs < 5000) return;
-    _leaveSent = true;
-    const mins = _visibleMs / 60000;
-    logActivity('Left page', '', (mins < 1 ? Math.round(_visibleMs/1000) + ' sec' : mins.toFixed(1) + ' min') + ' on page', timingPayload(), true);
+    if (!_leaveSent && _visibleMs >= 5000) {
+      _leaveSent = true;
+      const mins = _visibleMs / 60000;
+      logActivity('Left page', '', (mins < 1 ? Math.round(_visibleMs/1000) + ' sec' : mins.toFixed(1) + ' min') + ' on page', timingPayload());
+    }
+    flushTracking(true);
   }
   document.addEventListener('visibilitychange', function(){
     if (document.visibilityState === 'hidden') leave();
