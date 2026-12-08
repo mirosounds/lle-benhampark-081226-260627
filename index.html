@@ -802,7 +802,9 @@ function dwellSnapshot(){
   });
   return out;
 }
-function timingPayload(){ return { seconds: Math.round(_visibleNow() / 1000), scroll: _maxScroll, dwell: dwellSnapshot() }; }
+/* check-ins and goodbyes also carry everything done so far this visit, so nothing is lost if one request fails */
+function seenList(){ return Object.keys(_activitySeen).filter(function(k){ return !/^(Left page|Heartbeat)\|/.test(k); }); }
+function timingPayload(){ return { seconds: Math.round(_visibleNow() / 1000), scroll: _maxScroll, dwell: dwellSnapshot(), seen: seenList() }; }
 /* events are queued and sent together (one request every few seconds, or straight away for
    sign-ins, ratings and leaving the page) - fewer requests, nothing lost in bursts */
 const _queue = [];
@@ -813,8 +815,12 @@ function flushTracking(keepalive){
   const events = _queue.splice(0, _queue.length);
   const v = visitorInfo() || {};
   const body = Object.assign({ type:'batch', proposal: PROPOSAL_NAME, visitor_name: v.name || '', business: v.business || '', sent_ts: Date.now() }, trackingContext(), { events: events });
+  const opts = { method:'POST', mode:'no-cors', credentials:'omit', keepalive: true, headers:{'Content-Type':'text/plain;charset=utf-8'}, body: JSON.stringify(body) };
   try {
-    fetch(SUBMIT_ENDPOINT, { method:'POST', mode:'no-cors', credentials:'omit', keepalive: !!keepalive, headers:{'Content-Type':'text/plain;charset=utf-8'}, body: JSON.stringify(body) }).catch(function(){});
+    fetch(SUBMIT_ENDPOINT, opts).catch(function(){
+      /* network failure: try once more a few seconds later */
+      setTimeout(function(){ try { fetch(SUBMIT_ENDPOINT, Object.assign({}, opts, { keepalive: false })).catch(function(){}); } catch(e){} }, 4000);
+    });
   } catch(e){}
 }
 function sendTracking(payload, now){
@@ -1524,6 +1530,20 @@ function addEmbedLoader(frame, el, evt){
     if (!label) { try { label = new URL(href, location.href).hostname.replace(/^www\./, ''); } catch(err){ label = 'link'; } }
     logActivity('Opened link', artist, label.slice(0, 60));
   }, true);
+  /* copying text (often lifting wording for the client) and printing / saving as PDF */
+  let _copyCount = 0;
+  document.addEventListener('copy', function(e){
+    if (_copyCount >= 5) return;
+    const sel = String((window.getSelection && window.getSelection()) || '').trim();
+    if (sel.length < 15) return;
+    _copyCount++;
+    const sn = window.getSelection && window.getSelection().anchorNode;
+    const el = sn ? (sn.nodeType === 1 ? sn : sn.parentElement) : null;
+    const node = el && el.closest ? el.closest('.artist-card') : null;
+    const nameEl = node ? node.querySelector('.artist-name') : null;
+    logActivity('Copied text', nameEl ? nameEl.textContent.trim() : '', '');
+  });
+  window.addEventListener('beforeprint', function(){ logActivity('Printed page', '', ''); flushTracking(true); });
 })();
 </script>
 </body>
