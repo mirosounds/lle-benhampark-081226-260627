@@ -740,15 +740,41 @@ function markOwnerDevice(name, company){
   startVisit();
 }
 
-/* ---- visitor activity log -> "Activity" tab of the leads sheet ----
-   Named visitors only (people who passed the lead gate). Never logs bots or
-   Rory's own devices. One row per: proposal opened, artist scrolled into
-   view (once per artist per visit), video played, artist profile opened,
-   and time on page when they leave. */
-const ACTIVITY_EVENTS = { artist_section_view:'Viewed artist', artist_video_click:'Played video', artist_profile_click:'Opened artist profile' };
+/* ---- Tracking v3 (Dec 2026): visitor activity -> leads sheet (Summary / Visits / Log tabs) ----
+   Named visitors only (people who passed the lead gate). Never logs bots or Rory's own devices.
+   Sends: opened, artist viewed (once per artist per visit), video played, links/overview/sections,
+   a heartbeat every minute while the page is open, and time on page + per-act time on screen +
+   scroll depth whenever they switch away or leave. Every payload carries visit/visitor ids,
+   visit number, device and where they came from. */
+const ACTIVITY_EVENTS = { artist_section_view:'Viewed artist', artist_video_click:'Played video', artist_profile_click:'Opened artist profile', overview_open:'Opened overview' };
 const _activitySeen = {};
 const _pendingViews = [];
-let _visitStarted = false, _visibleMs = 0, _visibleSince = 0, _leaveSent = false;
+let _visitStarted = false, _visibleMs = 0, _visibleSince = 0, _leaveSent = false, _hbCount = 0, _maxScroll = 0, _visitNo = 0;
+const _dwellMs = {}, _dwellSince = {}, _dwellOn = {};
+function _rid(){ return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-5); }
+const VISIT_ID = _rid();
+const VISITOR_ID = (function(){ try { let v = localStorage.getItem('miro_vid'); if (!v) { v = _rid(); localStorage.setItem('miro_vid', v); } return v; } catch(e){ return ''; } })();
+const DEVICE = (function(){
+  const ua = navigator.userAgent || '';
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
+  if (/iPhone/.test(ua)) return 'iPhone';
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Android phone' : 'Android tablet';
+  if (/Macintosh/.test(ua)) return 'Mac';
+  if (/Windows/.test(ua)) return 'Windows PC';
+  return /Mobi/i.test(ua) ? 'Mobile' : 'Other';
+})();
+const VISIT_FROM = (function(){
+  try {
+    const p = new URLSearchParams(location.search);
+    const src = p.get('src') || p.get('utm_source');
+    if (src) return src;
+    if (document.referrer) { const h = new URL(document.referrer).hostname.replace(/^www\./,''); if (h && h !== location.hostname) return h; }
+  } catch(e){}
+  return 'direct';
+})();
+function trackingContext(){
+  return { visit_id: VISIT_ID, visitor_id: VISITOR_ID, visit_no: _visitNo, device: DEVICE, from: VISIT_FROM, page_url: location.origin + location.pathname };
+}
 function ownerDevice(){ try { return localStorage.getItem('miro_internal') === '1'; } catch(e){ return false; } }
 function visitorInfo(){
   try {
@@ -757,37 +783,68 @@ function visitorInfo(){
   } catch(e){}
   return null;
 }
-function logActivity(label, artist, detail, keepalive){
+function _pageVisible(){ return document.visibilityState === 'visible'; }
+function _visibleNow(){ return _visibleMs + (_visibleSince ? Date.now() - _visibleSince : 0); }
+/* per-act time on screen: a card counts while at least half of it (or half the screen) shows */
+function setDwell(name, on){
+  if (!name) return;
+  const now = Date.now();
+  if (on) { _dwellOn[name] = 1; if (!_dwellSince[name] && _pageVisible()) _dwellSince[name] = now; }
+  else { delete _dwellOn[name]; if (_dwellSince[name]) { _dwellMs[name] = (_dwellMs[name] || 0) + now - _dwellSince[name]; _dwellSince[name] = 0; } }
+}
+function _pauseDwell(){ const now = Date.now(); Object.keys(_dwellSince).forEach(function(n){ if (_dwellSince[n]) { _dwellMs[n] = (_dwellMs[n] || 0) + now - _dwellSince[n]; _dwellSince[n] = 0; } }); }
+function _resumeDwell(){ const now = Date.now(); Object.keys(_dwellOn).forEach(function(n){ if (!_dwellSince[n]) _dwellSince[n] = now; }); }
+function dwellSnapshot(){
+  const now = Date.now(), out = {};
+  Object.keys(Object.assign({}, _dwellMs, _dwellSince)).forEach(function(n){
+    const ms = (_dwellMs[n] || 0) + (_dwellSince[n] ? now - _dwellSince[n] : 0);
+    if (ms >= 1000) out[n] = Math.round(ms / 1000);
+  });
+  return out;
+}
+function timingPayload(){ return { seconds: Math.round(_visibleNow() / 1000), scroll: _maxScroll, dwell: dwellSnapshot() }; }
+function sendTracking(payload, keepalive){
+  if (!SUBMIT_ENDPOINT) return;
+  try {
+    fetch(SUBMIT_ENDPOINT, { method:'POST', mode:'no-cors', credentials:'omit', keepalive: !!keepalive, headers:{'Content-Type':'text/plain;charset=utf-8'}, body: JSON.stringify(Object.assign({}, trackingContext(), payload)) }).catch(function(){});
+  } catch(e){}
+}
+function logActivity(label, artist, detail, extra, keepalive){
   if (IS_BOT || ownerDevice()) return;
   const v = visitorInfo();
   if (!v || !v.name) { if (label === 'Viewed artist') _pendingViews.push(artist); return; }
   const key = label + '|' + (artist || '') + '|' + (detail || '');
-  if (label !== 'Left page' && _activitySeen[key]) return;
+  if (label !== 'Left page' && label !== 'Heartbeat' && _activitySeen[key]) return;
   _activitySeen[key] = 1;
-  const payload = { type:'activity', proposal: PROPOSAL_NAME, visitor_name: v.name, business: v.business, event: label, artist: artist || '', detail: detail || '', ts: Date.now() };
-  try {
-    fetch(SUBMIT_ENDPOINT, { method:'POST', mode:'no-cors', keepalive: !!keepalive, headers:{'Content-Type':'text/plain;charset=utf-8'}, body: JSON.stringify(payload) }).catch(function(){});
-  } catch(e){}
+  sendTracking(Object.assign({ type:'activity', proposal: PROPOSAL_NAME, visitor_name: v.name, business: v.business, event: label, artist: artist || '', detail: detail || '', ts: Date.now() }, extra || {}), keepalive);
 }
 function startVisit(){
   if (_visitStarted || document.documentElement.dataset.status === 'hold') return;
   if (!visitorInfo()) return;
   _visitStarted = true;
-  _visibleSince = document.visibilityState === 'visible' ? Date.now() : 0;
-  logActivity('Opened proposal', '', document.referrer ? 'from ' + document.referrer.split('/')[2] : '');
+  try { const k = 'miro_visits_' + LEAD_STORAGE_KEY; _visitNo = (parseInt(localStorage.getItem(k) || '0', 10) || 0) + 1; localStorage.setItem(k, String(_visitNo)); } catch(e){ _visitNo = 1; }
+  _visibleSince = _pageVisible() ? Date.now() : 0;
+  logActivity('Opened proposal', '', VISIT_FROM === 'direct' ? '' : 'from ' + VISIT_FROM);
   _pendingViews.splice(0).forEach(function(a){ logActivity('Viewed artist', a, ''); });
   function leave(){
     if (_visibleSince) { _visibleMs += Date.now() - _visibleSince; _visibleSince = 0; }
+    _pauseDwell();
     if (_leaveSent || _visibleMs < 5000) return;
     _leaveSent = true;
     const mins = _visibleMs / 60000;
-    logActivity('Left page', '', (mins < 1 ? Math.round(_visibleMs/1000) + ' sec' : mins.toFixed(1) + ' min') + ' on page', true);
+    logActivity('Left page', '', (mins < 1 ? Math.round(_visibleMs/1000) + ' sec' : mins.toFixed(1) + ' min') + ' on page', timingPayload(), true);
   }
   document.addEventListener('visibilitychange', function(){
     if (document.visibilityState === 'hidden') leave();
-    else { _visibleSince = Date.now(); _leaveSent = false; }
+    else { _visibleSince = Date.now(); _leaveSent = false; _resumeDwell(); }
   });
   window.addEventListener('pagehide', leave);
+  /* heartbeat: keeps time on page right even if the phone kills the tab without a goodbye */
+  setInterval(function(){
+    if (!_pageVisible() || _hbCount >= 30 || _visibleNow() < 20000) return;
+    _hbCount++;
+    logActivity('Heartbeat', '', '', timingPayload());
+  }, 60000);
 }
 document.addEventListener('DOMContentLoaded', function(){ startVisit(); });
 
@@ -808,13 +865,7 @@ function trackEvent(name, params){
 const SUBMIT_ENDPOINT = 'https://script.google.com/macros/s/AKfycbzUdRZCseWxOLPTHE1aTlfwqiRebE91H2glPmBAA3I9eDtvQ4tZG8Gt_3nMB2NT9mor/exec';
 
 function submitToEndpoint(payload){
-  if (!SUBMIT_ENDPOINT) return;
-  fetch(SUBMIT_ENDPOINT, {
-    method:'POST',
-    mode:'no-cors',
-    headers:{'Content-Type':'text/plain;charset=utf-8'},
-    body: JSON.stringify(payload)
-  }).catch(function(){});
+  sendTracking(payload, true);
 }
 
 const LEAD_STORAGE_KEY = 'miro_lead_lle-benhampark';
@@ -1064,7 +1115,7 @@ document.querySelectorAll('.rating-row').forEach(function(row){
 
   function sendRating(rating, comment){
     trackEvent('artist_rating', { artist_name: artistName, rating: rating, has_comment: !!comment });
-    submitToEndpoint({ type:'artist_rating', proposal: PROPOSAL_NAME, artist: artistName, rating: rating, comment: comment || '', visitor_name: getVisitorName(), ts: Date.now() });
+    submitToEndpoint({ type:'artist_rating', proposal: PROPOSAL_NAME, artist: artistName, rating: rating, comment: comment || '', visitor_name: getVisitorName(), business: (visitorInfo() || {}).business || '', ts: Date.now() });
     thanks.classList.add('show');
   }
 
@@ -1402,6 +1453,62 @@ function addEmbedLoader(frame, el, evt){
     });
   }, { threshold:0.2 });
   document.querySelectorAll('.reveal, body > .wrap .divider').forEach(function(el){ io.observe(el); });
+})();
+
+/* ---- Tracking v3 extras: per-act time on screen, sections reached, scroll depth, link clicks ---- */
+(function(){
+  if (IS_BOT) return;
+  const cards = document.querySelectorAll('[data-artist-section]');
+  if ('IntersectionObserver' in window && cards.length) {
+    const io = new IntersectionObserver(function(entries){
+      entries.forEach(function(en){
+        const nameEl = en.target.querySelector('.artist-name');
+        const name = nameEl ? nameEl.textContent.trim() : '';
+        const vh = window.innerHeight || 1;
+        const on = en.isIntersecting && (en.intersectionRatio >= 0.5 || en.intersectionRect.height >= vh * 0.5);
+        setDwell(name, on);
+      });
+    }, { threshold: [0, 0.25, 0.5, 0.75, 1] });
+    cards.forEach(function(c){ io.observe(c); });
+  }
+  const terms = Array.prototype.find.call(document.querySelectorAll('.partnership-box'), function(b){ return /Proposal Terms/i.test(b.textContent || ''); });
+  const sections = [[document.getElementById('next-steps'), 'Next Steps'], [terms, 'Proposal Terms'], [document.getElementById('about'), 'About Us']].filter(function(s){ return s[0]; });
+  if ('IntersectionObserver' in window && sections.length) {
+    const so = new IntersectionObserver(function(entries){
+      entries.forEach(function(en){
+        if (!en.isIntersecting) return;
+        const s = sections.find(function(x){ return x[0] === en.target; });
+        if (s) { logActivity('Reached section', '', s[1]); so.unobserve(en.target); }
+      });
+    }, { threshold: 0.4 });
+    sections.forEach(function(s){ so.observe(s[0]); });
+  }
+  let ticking = false;
+  function measure(){
+    const doc = document.documentElement;
+    const h = Math.max(doc.scrollHeight, document.body.scrollHeight) || 1;
+    const pct = Math.min(100, Math.round(((window.scrollY || doc.scrollTop) + window.innerHeight) / h * 100));
+    if (pct > _maxScroll) _maxScroll = pct;
+    ticking = false;
+  }
+  window.addEventListener('scroll', function(){ if (!ticking) { ticking = true; requestAnimationFrame(measure); } }, { passive:true });
+  document.addEventListener('click', function(e){
+    const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a || a.classList.contains('profile-link')) return;
+    const href = a.getAttribute('href') || '';
+    if (!href || href.charAt(0) === '#') return;
+    const card = a.closest('.artist-card');
+    const nameEl = card ? card.querySelector('.artist-name') : null;
+    const artist = nameEl ? nameEl.textContent.trim() : '';
+    if (/^mailto:/i.test(href)) { logActivity('Clicked email', '', href.replace(/^mailto:/i, '')); return; }
+    if (/^tel:/i.test(href)) { logActivity('Clicked phone', '', ''); return; }
+    let label = '';
+    if (a.classList.contains('rep-link')) label = 'Repertoire';
+    else if (a.classList.contains('ig-link')) label = ((a.getAttribute('aria-label') || '').match(/ on (\w+)/) || [0, 'Social'])[1];
+    else label = (a.textContent || '').replace(/[→↗>\s]+$/, '').replace(/\s+/g, ' ').trim();
+    if (!label) { try { label = new URL(href, location.href).hostname.replace(/^www\./, ''); } catch(err){ label = 'link'; } }
+    logActivity('Opened link', artist, label.slice(0, 60));
+  }, true);
 })();
 </script>
 </body>
