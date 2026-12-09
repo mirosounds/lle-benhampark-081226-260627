@@ -893,7 +893,7 @@ function trackEvent(name, params){
   gtag('event', name, Object.assign({ proposal_name: PROPOSAL_NAME }, params));
   if (ACTIVITY_EVENTS[name]) {
     const artist = String(params.artist_name || '').replace(/&amp;/g,'&');
-    logActivity(ACTIVITY_EVENTS[name], artist, params.video_label || '');
+    logActivity(ACTIVITY_EVENTS[name], artist, params.video_label || '', params.video_platform ? { platform: params.video_platform } : null);
   }
 }
 
