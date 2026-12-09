@@ -804,7 +804,25 @@ function dwellSnapshot(){
 }
 /* check-ins and goodbyes also carry everything done so far this visit, so nothing is lost if one request fails */
 function seenList(){ return Object.keys(_activitySeen).filter(function(k){ return !/^(Left page|Heartbeat)\|/.test(k); }); }
-function timingPayload(){ return { seconds: Math.round(_visibleNow() / 1000), scroll: _maxScroll, dwell: dwellSnapshot(), seen: seenList() }; }
+/* video watch time: seconds actually played and how far in, per video (Vimeo, YouTube, native - not Drive) */
+const _watch = {};
+function noteVideoTime(key, pos, dur){
+  if (!key || !isFinite(pos)) return;
+  const w = _watch[key] || (_watch[key] = { s: 0, max: 0, dur: 0, last: null });
+  if (w.last !== null && pos > w.last && pos - w.last <= 3) w.s += pos - w.last;
+  w.last = pos;
+  if (pos > w.max) w.max = pos;
+  if (dur && isFinite(dur) && dur > 0) w.dur = dur;
+}
+function watchSnapshot(){
+  const out = {};
+  Object.keys(_watch).forEach(function(k){
+    const w = _watch[k];
+    if (w.s >= 1) out[k] = { s: Math.round(w.s), pct: w.dur ? Math.min(100, Math.round(w.max / w.dur * 100)) : 0 };
+  });
+  return out;
+}
+function timingPayload(){ return { seconds: Math.round(_visibleNow() / 1000), scroll: _maxScroll, dwell: dwellSnapshot(), seen: seenList(), watch: watchSnapshot() }; }
 /* events are queued and sent together (one request every few seconds, or straight away for
    sign-ins, ratings and leaving the page) - fewer requests, nothing lost in bursts */
 const _queue = [];
@@ -1228,6 +1246,7 @@ ALL_ARTISTS.forEach(function(a, idx){
       vid.src = v.nativeVideo + (v.start ? '#t=' + v.start : '');
       vid.controls = true; vid.autoplay = true; vid.playsInline = true; vid.preload = 'auto';
       vid.dataset.artist = a.name;
+      vid.dataset.label = v.label || '';
       frame.classList.remove('yt-facade');
       frame.removeAttribute('role'); frame.removeAttribute('tabindex');
       frame.innerHTML = '';
@@ -1245,6 +1264,7 @@ ALL_ARTISTS.forEach(function(a, idx){
     iframe.referrerPolicy = 'strict-origin-when-cross-origin';
     iframe.loading = 'lazy';
     iframe.dataset.artist = a.name;
+    iframe.dataset.label = v.label || '';
     frame.classList.remove('yt-facade');
     frame.removeAttribute('role');
     frame.removeAttribute('tabindex');
@@ -1544,6 +1564,55 @@ function addEmbedLoader(frame, el, evt){
     logActivity('Copied text', nameEl ? nameEl.textContent.trim() : '', '');
   });
   window.addEventListener('beforeprint', function(){ logActivity('Printed page', '', ''); flushTracking(true); });
+  /* video players: ask Vimeo / YouTube to report playback, then add up the seconds watched */
+  const players = [];
+  function keyFor(el){ return (el.dataset.artist || '') + (el.dataset.label ? ' - ' + el.dataset.label : ''); }
+  function hook(el){
+    if (!el || el.__miroWatch) return;
+    el.__miroWatch = 1;
+    const key = keyFor(el);
+    if (el.tagName === 'VIDEO') {
+      el.addEventListener('timeupdate', function(){ noteVideoTime(key, el.currentTime, el.duration); });
+      return;
+    }
+    const src = el.getAttribute('src') || '';
+    const p = { el: el, key: key, kind: /player\.vimeo\.com/.test(src) ? 'vimeo' : /youtube(-nocookie)?\.com/.test(src) ? 'yt' : '', heard: false };
+    if (!p.kind) return;
+    players.push(p);
+    let tries = 0;
+    function hello(){
+      if (p.heard || tries++ > 20 || !el.contentWindow) return;
+      try {
+        if (p.kind === 'vimeo') ['timeupdate', 'playProgress'].forEach(function(ev){ el.contentWindow.postMessage({ method: 'addEventListener', value: ev }, 'https://player.vimeo.com'); });
+        else el.contentWindow.postMessage(JSON.stringify({ event: 'listening', id: players.length, channel: 'widget' }), '*');
+      } catch(err){}
+      setTimeout(hello, 600);
+    }
+    el.addEventListener('load', function(){ setTimeout(hello, 300); });
+    setTimeout(hello, 1500);
+  }
+  window.addEventListener('message', function(e){
+    const p = players.find(function(x){ return x.el.contentWindow === e.source; });
+    if (!p) return;
+    let d = e.data;
+    if (typeof d === 'string') { try { d = JSON.parse(d); } catch(err){ return; } }
+    if (!d || typeof d !== 'object') return;
+    if (p.kind === 'vimeo') {
+      if (d.event === 'ready') { p.heard = false; try { ['timeupdate', 'playProgress'].forEach(function(ev){ p.el.contentWindow.postMessage({ method: 'addEventListener', value: ev }, 'https://player.vimeo.com'); }); } catch(err){} return; }
+      if ((d.event === 'timeupdate' || d.event === 'playProgress') && d.data) { p.heard = true; noteVideoTime(p.key, Number(d.data.seconds), Number(d.data.duration)); }
+    } else if (p.kind === 'yt') {
+      p.heard = true;
+      const info = d.info;
+      if (info && typeof info === 'object' && typeof info.currentTime === 'number') noteVideoTime(p.key, info.currentTime, info.duration);
+    }
+  });
+  new MutationObserver(function(muts){
+    muts.forEach(function(m){ m.addedNodes.forEach(function(n){
+      if (n.nodeType !== 1) return;
+      if (n.matches && n.matches('iframe[data-artist], video[data-artist]')) hook(n);
+      if (n.querySelectorAll) n.querySelectorAll('iframe[data-artist], video[data-artist]').forEach(hook);
+    }); });
+  }).observe(document.body, { childList: true, subtree: true });
 })();
 </script>
 </body>
